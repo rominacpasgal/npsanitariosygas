@@ -240,7 +240,7 @@
   }
   if (!document.getElementById('page-stock')) {
     const section = document.createElement('section'); section.className = 'section'; section.id = 'page-stock';
-    section.innerHTML = `<div class="heading"><div><div class="eyebrow">Inventario</div><h1>Stock de repuestos</h1><div class="sub">Cada unidad tiene su propio código numérico, aunque varias sean del mismo tipo.</div></div><div class="actions"><button class="btn primary" onclick="openStockItem()">＋ Nuevo repuesto</button><button class="btn" onclick="openForm('expense')">＋ Registrar compra</button></div></div><div class="panel table-wrap"><table class="data-table"><thead><tr><th>Código / repuesto</th><th>Disponibilidad</th><th>Costo unitario</th><th>Precio al cliente</th><th>Mínimo por tipo</th><th>Acciones / trabajo usado</th></tr></thead><tbody id="stockTable"></tbody></table></div><div class="info">Podés registrar repuestos recuperados sin cargar una compra. En un trabajo, las unidades seleccionadas se descuentan al pasar a “En curso” o a un estado realizado; cada una queda vinculada al trabajo donde se usó.</div>`;
+    section.innerHTML = `<div class="heading"><div><div class="eyebrow">Inventario</div><h1>Stock de repuestos</h1><div class="sub">Cada unidad tiene su propio código numérico, aunque varias sean del mismo tipo.</div></div><div class="actions"><button class="btn primary" onclick="openStockItem()">＋ Nuevo repuesto</button><button class="btn" onclick="openForm('expense')">＋ Registrar compra</button></div></div><div class="toolbar"><input class="search" id="stockSearch" placeholder="Buscar repuesto por nombre o código…" oninput="renderStock()"><select class="filter" id="stockStateFilter" onchange="renderStock()"><option value="all">Todos los repuestos</option><option value="active">Activos</option><option value="inactive">Dados de baja</option></select></div><div class="panel table-wrap"><table class="data-table"><thead><tr><th><button type="button" class="link" style="border:0;background:transparent;padding:0;text-transform:uppercase;cursor:pointer" title="Ordenar por nombre" onclick="toggleStockNameSort()">Repuesto / código ↕</button></th><th>Disponibilidad</th><th>Costo unitario</th><th>Precio al cliente</th><th>Mínimo por tipo</th><th>Acciones / trabajo usado</th></tr></thead><tbody id="stockTable"></tbody></table></div><div class="info">Podés registrar repuestos recuperados sin cargar una compra. En un trabajo, las unidades seleccionadas se descuentan al pasar a “En curso” o a un estado realizado; cada una queda vinculada al trabajo donde se usó.</div>`;
     document.querySelector('main .content').appendChild(section);
   }
   const baseNavigate = window.navigate;
@@ -256,7 +256,7 @@
     if(!item)return;
     for(let n=0;n<count;n++){
       const available=db.stockItems.find(candidate=>candidate.id===item.id);
-      if(available&&qty(available)<1){available.quantity=1;continue;}
+      if(available&&qty(available)<1){available.quantity=1;available.active=true;continue;}
       const code=window.suggestedStockCode();if(!code)continue;
       db.stockItems.push({...item,id:crypto.randomUUID(),code,quantity:1});
     }
@@ -292,14 +292,23 @@
     if(migratedIds.size)db.stockMoves=db.stockMoves.filter(m=>!(m.type==='usage'&&migratedIds.has(m.referenceId)));
     return changed;
   }
+  let stockNameSort=0;
+  window.toggleStockNameSort=function(){stockNameSort=stockNameSort===1?-1:1;window.renderStock();};
   window.renderStock = function() {
     const target = document.getElementById('stockTable'); if (!target) return;
-    target.innerHTML = db.stockItems.length ? [...db.stockItems].sort((a,b)=>Number(a.code)-Number(b.code)||a.name.localeCompare(b.name,'es')).map(item => {
-      const availableByName=db.stockItems.filter(candidate=>candidate.name===item.name&&qty(candidate)>0).length;
+    const search=(document.getElementById('stockSearch')?.value||'').trim().toLocaleLowerCase('es'),stateFilter=document.getElementById('stockStateFilter')?.value||'all';
+    const items=db.stockItems.filter(item=>{
+      const matchesSearch=!search||[item.name,item.code,item.observation].some(value=>String(value||'').toLocaleLowerCase('es').includes(search));
+      const inactive=item.active===false,matchesState=stateFilter==='all'||(stateFilter==='inactive'?inactive:!inactive);
+      return matchesSearch&&matchesState;
+    }).sort((a,b)=>stockNameSort?stockNameSort*a.name.localeCompare(b.name,'es',{sensitivity:'base'})||Number(a.code)-Number(b.code):Number(a.code)-Number(b.code)||a.name.localeCompare(b.name,'es'));
+    target.innerHTML = items.length ? items.map(item => {
+      const availableByName=db.stockItems.filter(candidate=>candidate.name===item.name&&candidate.active!==false&&qty(candidate)>0).length;
       const low = Number(item.minimum || 0) > 0 && availableByName <= Number(item.minimum || 0);
       const usage=db.stockMoves.find(m=>m.type==='usage'&&m.itemId===item.id),usedJob=usage&&db.jobs.find(j=>j.id===usage.referenceId);
-      return `<tr><td><b>${esc(item.name)}</b><br><span class="muted">Código ${esc(item.code||'—')}</span>${item.observation?`<br><span class="muted">${esc(item.observation)}</span>`:''}</td><td><b>${qty(item)>0?'Disponible':usedJob?'Usado':'No disponible'}</b>${low?' <span class="badge pending">Stock bajo</span>':''}</td><td>${money(item.unitCost)}</td><td>${money(item.unitPrice)}</td><td>${Number(item.minimum||0)}</td><td>${usedJob?`<span class="muted">${esc(usedJob.title||usedJob.description||'Trabajo')} · ${dateFmt(usedJob.realizedDate||usedJob.date)}</span><br>`:''}<button class="btn" style="padding:6px 9px" onclick="openStockItem('${item.id}')">Editar</button> <button class="btn" style="padding:6px 9px" onclick="deleteStockItem('${item.id}')">Eliminar</button></td></tr>`;
-    }).join('') : '<tr><td colspan="6" class="empty">Todavía no hay repuestos. Agregá uno o vinculá una compra a un artículo nuevo.</td></tr>';
+      const state=qty(item)>0?(item.active===false?'Inactivo':'Disponible'):usedJob?'Usado':item.active===false?'Inactivo':'No disponible';
+      return `<tr style="${item.active===false?'opacity:.56;filter:grayscale(1);':''}"><td><b>${esc(item.name)}</b><br><span class="muted">Código ${esc(item.code||'—')}</span>${item.observation?`<br><span class="muted">${esc(item.observation)}</span>`:''}</td><td><b>${state}</b>${low&&item.active!==false?' <span class="badge pending">Stock bajo</span>':''}</td><td>${money(item.unitCost)}</td><td>${money(item.unitPrice)}</td><td>${Number(item.minimum||0)}</td><td><button class="btn" style="padding:6px 9px" onclick="viewStockHistory('${item.id}')">Movimientos</button> <button class="btn" style="padding:6px 9px" onclick="openStockItem('${item.id}')">Editar</button> <button class="btn" style="padding:6px 9px" onclick="toggleStockItem('${item.id}')">${item.active===false?'Activar':'Dar de baja'}</button> <button class="btn" style="padding:6px 9px" onclick="deleteStockItem('${item.id}')">Eliminar</button></td></tr>`;
+    }).join('') : `<tr><td colspan="6" class="empty">${db.stockItems.length?'No hay repuestos que coincidan con la búsqueda y el filtro.':'Todavía no hay repuestos. Agregá uno o vinculá una compra a un artículo nuevo.'}</td></tr>`;
   };
   window.openStockItem = function(id=null) {
     const old = id ? db.stockItems.find(x=>x.id===id) : null;
@@ -310,6 +319,31 @@
     if(old){f.elements.stockName.value=old.name;f.elements.stockUnit.value=old.unit||'u.';f.elements.stockObservation.value=old.observation||'';f.elements.stockQty.value=qty(old);f.elements.stockQty.disabled=true;f.elements.stockCost.value=old.unitCost||0;f.elements.stockPrice.value=old.unitPrice||0;f.elements.stockMin.value=old.minimum||0;}
     document.getElementById('entryForm').dataset.stockEdit=id||''; modal.classList.add('open');
   };
+  window.viewStockHistory=function(id){
+    const item=db.stockItems.find(entry=>entry.id===id);if(!item)return;
+    let modal=document.getElementById('stockHistoryModal');
+    if(!modal){modal=document.createElement('div');modal.id='stockHistoryModal';modal.className='modal-back';modal.innerHTML='<div class="modal"><div class="modal-head"><h2 id="stockHistoryTitle"></h2><button class="x" onclick="closeStockHistory()">×</button></div><div class="modal-body" id="stockHistoryBody"></div><div class="modal-foot"><button class="btn" onclick="closeStockHistory()">Cerrar</button></div></div>';modal.addEventListener('click',event=>{if(event.target===modal)window.closeStockHistory();});document.body.appendChild(modal);}
+    const records=[],seenJobs=new Set(),seenExpenses=new Set();
+    for(const expense of db.expenses){
+      const created=(expense.stockItemsCreated||[]).includes(id),template=expense.stockItemId===id;
+      if(created||template){const units=created?1:Number(expense.stockQty||0),amount=created&&Number(expense.stockQty)>0?Number(expense.amount||0)/Number(expense.stockQty):Number(expense.amount||0);records.push({date:expense.date,type:created?'Unidad comprada':'Compra asociada',detail:`${expense.detail||'Compra registrada'}${expense.category?` · ${expense.category}`:''}`,quantity:units,amount,orphan:false,refType:'expense',refId:expense.id});seenExpenses.add(expense.id);}
+    }
+    for(const job of db.jobs){
+      const lines=(job.stockUsedItems||[]).filter(line=>line.itemId===id);
+      for(const line of lines){const consumed=db.stockMoves.some(move=>move.type==='usage'&&move.itemId===id&&move.referenceId===job.id);records.push({date:consumed?(job.realizedDate||job.date):job.date,type:consumed?'Usado en trabajo':'Asignado a trabajo',detail:`${job.title||job.description||'Trabajo'} · ${line.code||item.code} · ${line.name||item.name}`,quantity:1,amount:line.purchaseCost,orphan:false,refType:'job',refId:job.id});seenJobs.add(job.id);}
+    }
+    for(const move of db.stockMoves.filter(entry=>entry.itemId===id)){
+      if(move.type==='usage'&& !seenJobs.has(move.referenceId)){const job=db.jobs.find(entry=>entry.id===move.referenceId);records.push({date:move.date,type:job?'Uso registrado':'Movimiento huérfano',detail:job?(job.title||job.description||'Trabajo'):`Trabajo eliminado o inexistente (${move.referenceId||'sin referencia'})`,quantity:Math.abs(Number(move.quantity||0)),amount:move.unitCost,orphan:!job,refType:job?'job':'',refId:job?.id||''});if(job)seenJobs.add(job.id);}
+      if(move.type==='purchase'&& !seenExpenses.has(move.referenceId)){const expense=db.expenses.find(entry=>entry.id===move.referenceId);records.push({date:move.date,type:expense?'Compra registrada':'Movimiento huérfano',detail:expense?expense.detail||'Compra registrada':`Compra eliminada o inexistente (${move.referenceId||'sin referencia'})`,quantity:Math.abs(Number(move.quantity||0)),amount:move.unitCost,orphan:!expense,refType:expense?'expense':'',refId:expense?.id||''});if(expense)seenExpenses.add(expense.id);}
+    }
+    records.sort((a,b)=>(b.date||'').localeCompare(a.date||''));
+    document.getElementById('stockHistoryTitle').textContent=`Movimientos · ${item.code||'—'} · ${item.name}`;
+    document.getElementById('stockHistoryBody').innerHTML=records.length?`<div class="panel table-wrap"><table class="data-table"><thead><tr><th>Fecha</th><th>Tipo</th><th>Detalle / referencia</th><th>Cantidad</th><th>Importe</th><th></th></tr></thead><tbody>${records.map(record=>`<tr><td>${dateFmt(record.date)}</td><td>${esc(record.type)}${record.orphan?' · huérfano':''}</td><td>${esc(record.detail)}</td><td>${record.quantity??'—'}</td><td>${record.amount!=null?money(record.amount):'—'}</td><td>${record.refType&&record.refId?`<button class="btn" style="padding:6px 9px" onclick="openStockRelated('${record.refType}','${record.refId}')">Abrir</button>`:'—'}</td></tr>`).join('')}</tbody></table></div>`:'<div class="empty">No hay compras ni trabajos asociados a este repuesto.</div>';
+    modal.classList.add('open');
+  };
+  window.closeStockHistory=()=>document.getElementById('stockHistoryModal')?.classList.remove('open');
+  window.openStockRelated=function(type,id){window.closeStockHistory();if(type==='job')window.openForm('job',id);else if(type==='expense')window.openForm('expense',id);};
+  window.toggleStockItem=function(id){const item=db.stockItems.find(entry=>entry.id===id);if(!item)return;item.active=item.active===false;save();renderStock();toast(item.active?'Repuesto reactivado':'Repuesto dado de baja; ya no aparece para asignar en trabajos o presupuestos');};
   const originalOpen = window.openForm;
   const dateToDisplay = value => /^\d{4}-\d{2}-\d{2}$/.test(value||'') ? value.split('-').reverse().join('/') : (value||'');
   const dateToISO = value => {
@@ -376,7 +410,7 @@
   };
   function stockOptions(selectedId='',allowUnavailable=[]){
     const allowed=new Set(allowUnavailable);
-    return '<option value="">Seleccionar repuesto del stock</option>'+db.stockItems.filter(item=>qty(item)>0||item.id===selectedId||allowed.has(item.id)).sort((a,b)=>Number(a.code)-Number(b.code)).map(item=>`<option value="${item.id}" ${item.id===selectedId?'selected':''}>${esc(item.code||'—')} · ${esc(item.name)}</option>`).join('');
+    return '<option value="">Seleccionar repuesto del stock</option>'+db.stockItems.filter(item=>item.id===selectedId||allowed.has(item.id)||(item.active!==false&&qty(item)>0)).sort((a,b)=>Number(a.code)-Number(b.code)).map(item=>`<option value="${item.id}" ${item.id===selectedId?'selected':''}>${esc(item.code||'—')} · ${esc(item.name)}</option>`).join('');
   }
   window.addJobStockRow=function(line={}){
     const container=document.getElementById('jobStockRows');if(!container)return;
@@ -497,7 +531,7 @@
       if(!/^\d{1,5}$/.test(code)||Number(code)<1||Number(code)>99999){toast('El código debe tener entre 1 y 5 dígitos numéricos.');return false;}
       if(db.stockItems.some(item=>/^\d{1,5}$/.test(String(item.code||''))&&Number(item.code)===Number(code)&&item.id!==old?.id)){toast('Ese código ya está asignado a otro repuesto.');return false;}
       if(!old&&(!Number.isInteger(quantity)||quantity<0)){toast('La cantidad inicial debe ser un número entero.');return false;}
-      const base={name,unit:form.elements.stockUnit.value.trim()||'u.',observation:form.elements.stockObservation.value.trim(),unitCost:Number(form.elements.stockCost.value||0),unitPrice:Number(form.elements.stockPrice.value||0),minimum:Number(form.elements.stockMin.value||0)};
+      const base={name,unit:form.elements.stockUnit.value.trim()||'u.',observation:form.elements.stockObservation.value.trim(),unitCost:Number(form.elements.stockCost.value||0),unitPrice:Number(form.elements.stockPrice.value||0),minimum:Number(form.elements.stockMin.value||0),active:old?old.active!==false:true};
       if(old){Object.assign(old,base,{code});}
       else{
         const first={id:crypto.randomUUID(),...base,code,quantity:quantity>0?1:0};db.stockItems.push(first);
@@ -595,9 +629,9 @@
       delete f.paymentDate;delete f.partsUsed;
       if(job)Object.assign(job,f);else{f.id=crypto.randomUUID();db.jobs.push(f);}
       const consumesStock=['En curso','Completado','Pendiente de cobro','Pagado'].includes(f.status);
-      for(const prior of job?.stockUsedItems||[]){const stock=db.stockItems.find(item=>item.id===prior.itemId);if(stock)stock.quantity=qty(stock)+1;}
+      for(const prior of job?.stockUsedItems||[]){const wasConsumed=db.stockMoves.some(move=>move.type==='usage'&&move.referenceId===job.id&&move.itemId===prior.itemId),stock=db.stockItems.find(item=>item.id===prior.itemId);if(wasConsumed&&stock){stock.quantity=qty(stock)+1;stock.active=true;}}
       db.stockMoves=db.stockMoves.filter(move=>!(move.type==='usage'&&move.referenceId===f.id));
-      if(consumesStock)for(const used of stockUsedItems){const stock=db.stockItems.find(item=>item.id===used.itemId);if(!stock||qty(stock)<1){toast('Un repuesto dejó de estar disponible; no se pudo guardar el trabajo.');return false;}stock.quantity=qty(stock)-1;db.stockMoves.push({id:crypto.randomUUID(),type:'usage',referenceId:f.id,itemId:stock.id,quantity:-1,unitCost:Number(stock.unitCost||0),date:f.realizedDate||f.date});}
+      if(consumesStock)for(const used of stockUsedItems){const stock=db.stockItems.find(item=>item.id===used.itemId);if(!stock||qty(stock)<1){toast('Un repuesto dejó de estar disponible; no se pudo guardar el trabajo.');return false;}stock.quantity=qty(stock)-1;if(qty(stock)<1)stock.active=false;db.stockMoves.push({id:crypto.randomUUID(),type:'usage',referenceId:f.id,itemId:stock.id,quantity:-1,unitCost:Number(stock.unitCost||0),date:f.realizedDate||f.date});}
       const equipment=db.equipment.find(x=>x.id===f.equipment);if(equipment&&f.realizedDate)equipment.last=f.realizedDate;
       const quoteId=field('quoteId')?.value;if(quoteId){const quote=db.quotes.find(q=>q.id===quoteId);if(quote)quote.jobId=f.id;}
       form.dataset.stockSubmitBusy='1';save();closeModal();form.reset();currentEditId=null;toast(job?'Cambios guardados':'Trabajo guardado');
@@ -618,7 +652,7 @@
     const result=originalSubmit.call(this,event);
     if(type==='expense') {
       const created=db.expenses.find(x=>!beforeExpenseIds.has(x.id));const expense=expenseSnapshot.oldId?db.expenses.find(x=>x.id===expenseSnapshot.oldId):created;
-      if(expense){if(expenseSnapshot.stockItemId){const template=db.stockItems.find(x=>x.id===expenseSnapshot.stockItemId),quantity=expenseSnapshot.stockQty;if(!template){toast('No se encontró el repuesto seleccionado; revisá el stock y volvé a guardar.');return false;}if(quantity>0){if(!Number.isInteger(quantity)||quantity<1){toast('La compra debe tener una cantidad entera mayor que cero.');return false;}const cost=Number(expense.amount||0)/quantity,created=[];for(let n=0;n<quantity;n++){const code=window.suggestedStockCode();if(!code){toast('No quedan códigos numéricos disponibles (máximo 99999).');return false;}const newItem={...template,id:crypto.randomUUID(),code,quantity:1,unitCost:cost};db.stockItems.push(newItem);created.push(newItem.id);db.stockMoves.push({id:crypto.randomUUID(),type:'purchase',referenceId:expense.id,itemId:newItem.id,quantity:1,unitCost:cost,date:expense.date});}expense.stockItemId=template.id;expense.stockQty=quantity;expense.stockUnitCost=cost;expense.stockItemsCreated=created;}}
+      if(expense){if(expenseSnapshot.stockItemId){const template=db.stockItems.find(x=>x.id===expenseSnapshot.stockItemId),quantity=expenseSnapshot.stockQty;if(!template){toast('No se encontró el repuesto seleccionado; revisá el stock y volvé a guardar.');return false;}if(quantity>0){if(!Number.isInteger(quantity)||quantity<1){toast('La compra debe tener una cantidad entera mayor que cero.');return false;}const cost=Number(expense.amount||0)/quantity,created=[];for(let n=0;n<quantity;n++){const code=window.suggestedStockCode();if(!code){toast('No quedan códigos numéricos disponibles (máximo 99999).');return false;}const newItem={...template,id:crypto.randomUUID(),code,quantity:1,unitCost:cost,active:true};db.stockItems.push(newItem);created.push(newItem.id);db.stockMoves.push({id:crypto.randomUUID(),type:'purchase',referenceId:expense.id,itemId:newItem.id,quantity:1,unitCost:cost,date:expense.date});}expense.stockItemId=template.id;expense.stockQty=quantity;expense.stockUnitCost=cost;expense.stockItemsCreated=created;}}
         else{expense.stockItemsCreated=[];delete expense.stockItemId;expense.stockQty=0;}
         if(expenseOldStockItems.length){db.stockItems=db.stockItems.filter(item=>!expenseOldStockItems.includes(item.id));db.stockMoves=db.stockMoves.filter(move=>!expenseOldStockItems.includes(move.itemId));}
         expense.jobRef=expenseSnapshot.jobRef;db.stockMoves=db.stockMoves.filter(move=>move.type!=='purchase'||move.referenceId!==expense.id||expense.stockItemsCreated?.includes(move.itemId));save();}
@@ -626,11 +660,19 @@
     setTimeout(()=>{delete form.dataset.stockSubmitBusy;},0);
     return result;
   };
-  window.deleteStockItem=function(id){const item=db.stockItems.find(x=>x.id===id);if(!item)return;if(db.stockMoves.some(m=>m.itemId===id)||db.expenses.some(e=>e.stockItemId===id)){toast('No se puede eliminar: este repuesto tiene compras o movimientos asociados.');return;}if(confirm('¿Eliminar este repuesto?')){db.stockItems=db.stockItems.filter(x=>x.id!==id);save();}};
+  window.deleteStockItem=function(id){
+    const item=db.stockItems.find(entry=>entry.id===id);if(!item)return;
+    const orphanMoves=db.stockMoves.filter(move=>move.itemId===id&&((move.type==='usage'&&!db.jobs.some(job=>job.id===move.referenceId))||(move.type==='purchase'&&!db.expenses.some(expense=>expense.id===move.referenceId))));
+    if(orphanMoves.length){db.stockMoves=db.stockMoves.filter(move=>!orphanMoves.includes(move));save();}
+    const linkedJobs=db.jobs.filter(job=>(job.stockUsedItems||[]).some(line=>line.itemId===id)||db.stockMoves.some(move=>move.type==='usage'&&move.itemId===id&&move.referenceId===job.id));
+    const linkedExpenses=db.expenses.filter(expense=>expense.stockItemId===id||(expense.stockItemsCreated||[]).includes(id)||db.stockMoves.some(move=>move.type==='purchase'&&move.itemId===id&&move.referenceId===expense.id));
+    if(linkedJobs.length||linkedExpenses.length){window.viewStockHistory(id);toast(`Tiene ${linkedJobs.length} trabajo(s) y ${linkedExpenses.length} compra(s) asociados. Revisá Movimientos o usá Dar de baja para conservar el historial.`);return;}
+    if(confirm(`¿Eliminar definitivamente ${item.code||''} · ${item.name}?`)){db.stockMoves=db.stockMoves.filter(move=>move.itemId!==id);db.stockItems=db.stockItems.filter(entry=>entry.id!==id);save();renderStock();}
+  };
   const oldDelete=window.deleteItem;
-  window.deleteItem=function(type,id){if(type==='expenses'){const e=db.expenses.find(x=>x.id===id);if(e?.stockItemsCreated?.length){if(e.stockItemsCreated.some(stockId=>db.stockMoves.some(move=>move.type==='usage'&&move.itemId===stockId))){toast('No se puede eliminar esta compra porque uno de sus repuestos ya fue usado.');return;}db.stockItems=db.stockItems.filter(item=>!e.stockItemsCreated.includes(item.id));}db.stockMoves=db.stockMoves.filter(m=>!(m.type==='purchase'&&m.referenceId===id));}if(type==='jobs'){for(const move of db.stockMoves.filter(entry=>entry.type==='usage'&&entry.referenceId===id)){const item=db.stockItems.find(stock=>stock.id===move.itemId);if(item)item.quantity=qty(item)+1;}db.stockMoves=db.stockMoves.filter(move=>!(move.type==='usage'&&move.referenceId===id));}oldDelete(type,id);save();renderStock();};
+  window.deleteItem=function(type,id){if(type==='expenses'){const e=db.expenses.find(x=>x.id===id);if(e?.stockItemsCreated?.length){if(e.stockItemsCreated.some(stockId=>db.stockMoves.some(move=>move.type==='usage'&&move.itemId===stockId))){toast('No se puede eliminar esta compra porque uno de sus repuestos ya fue usado.');return;}db.stockItems=db.stockItems.filter(item=>!e.stockItemsCreated.includes(item.id));}db.stockMoves=db.stockMoves.filter(m=>!(m.type==='purchase'&&m.referenceId===id));}if(type==='jobs'){const job=db.jobs.find(entry=>entry.id===id),moves=db.stockMoves.filter(move=>move.type==='usage'&&move.referenceId===id),movedIds=new Set(moves.map(move=>move.itemId));for(const move of moves){const item=db.stockItems.find(stock=>stock.id===move.itemId);if(item){item.quantity=qty(item)+1;item.active=true;}}for(const line of job?.stockUsedItems||[]){if(movedIds.has(line.itemId))continue;const item=db.stockItems.find(stock=>stock.id===line.itemId);if(item){item.quantity=qty(item)+1;item.active=true;}}db.stockMoves=db.stockMoves.filter(move=>!(move.type==='usage'&&move.referenceId===id));}oldDelete(type,id);save();renderStock();};
   const baseSetStatus=window.setStatus;
-  window.setStatus=function(id,status){const job=db.jobs.find(item=>item.id===id);if(!job)return;const hasUsage=db.stockMoves.some(move=>move.type==='usage'&&move.referenceId===id),willUse=['En curso','Completado','Pendiente de cobro','Pagado'].includes(status);if(willUse&&!hasUsage&&(job.stockUsedItems||[]).some(line=>{const item=db.stockItems.find(stock=>stock.id===line.itemId);return !item||qty(item)<1;})){toast('Uno de los repuestos del trabajo ya no está disponible. Editá el registro y elegí otra unidad.');renderJobs();return;}baseSetStatus(id,status);if(willUse&&!hasUsage){for(const line of job.stockUsedItems||[]){const item=db.stockItems.find(stock=>stock.id===line.itemId);if(item){item.quantity=qty(item)-1;db.stockMoves.push({id:crypto.randomUUID(),type:'usage',referenceId:id,itemId:item.id,quantity:-1,unitCost:Number(item.unitCost||0),date:job.realizedDate||job.date});}}}else if(!willUse&&hasUsage){for(const move of db.stockMoves.filter(entry=>entry.type==='usage'&&entry.referenceId===id)){const item=db.stockItems.find(stock=>stock.id===move.itemId);if(item)item.quantity=qty(item)+1;}db.stockMoves=db.stockMoves.filter(move=>!(move.type==='usage'&&move.referenceId===id));}save();renderStock();};
+  window.setStatus=function(id,status){const job=db.jobs.find(item=>item.id===id);if(!job)return;const hasUsage=db.stockMoves.some(move=>move.type==='usage'&&move.referenceId===id),willUse=['En curso','Completado','Pendiente de cobro','Pagado'].includes(status);if(willUse&&!hasUsage&&(job.stockUsedItems||[]).some(line=>{const item=db.stockItems.find(stock=>stock.id===line.itemId);return !item||qty(item)<1;})){toast('Uno de los repuestos del trabajo ya no está disponible. Editá el registro y elegí otra unidad.');renderJobs();return;}baseSetStatus(id,status);if(willUse&&!hasUsage){for(const line of job.stockUsedItems||[]){const item=db.stockItems.find(stock=>stock.id===line.itemId);if(item){item.quantity=qty(item)-1;if(qty(item)<1)item.active=false;db.stockMoves.push({id:crypto.randomUUID(),type:'usage',referenceId:id,itemId:item.id,quantity:-1,unitCost:Number(item.unitCost||0),date:job.realizedDate||job.date});}}}else if(!willUse&&hasUsage){for(const move of db.stockMoves.filter(entry=>entry.type==='usage'&&entry.referenceId===id)){const item=db.stockItems.find(stock=>stock.id===move.itemId);if(item){item.quantity=qty(item)+1;item.active=true;}}db.stockMoves=db.stockMoves.filter(move=>!(move.type==='usage'&&move.referenceId===id));}save();renderStock();};
   const priorRenderAll=window.renderAll;
   window.renderAll=function(){const migrated=window.normalizeIndividualStock()||migrateLegacyWorkMaterials();priorRenderAll();renderStock();if(migrated)window.queueCloudSave?.();};
   const completedStatuses=new Set(['Completado','Pendiente de cobro','Pagado']);
