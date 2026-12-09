@@ -8,7 +8,7 @@
   const firstPasswordFields = document.getElementById('firstPasswordFields');
   const migrationActions = document.getElementById('migrationActions');
   const passwordModal = document.getElementById('passwordModal');
-  let client = null, user = null, membership = null, loaded = false, loading = false;
+  let client = null, user = null, membership = null, loaded = false, loading = false, authListenerInstalled = false;
   let lastUpdatedAt = null, saveTimer = null, saving = false, dirtyAgain = false, hasPendingSave = false;
   let passwordMode = 'change';
 
@@ -42,6 +42,17 @@
     document.getElementById('cloudSignOut').onclick = async () => { await client.auth.signOut(); };
   }
   function showError(err) { errorBox.textContent = err?.message || String(err || 'Ocurrió un error.'); }
+  function initializeClient() {
+    if (client) return client;
+    const config = window.NP_CLOUD_CONFIG || {};
+    if (!window.supabase) throw new Error('No cargó la biblioteca de Supabase desde Internet. Probá recargar y verificá que el navegador permita jsDelivr o unpkg.');
+    if (!config.url || !config.publishableKey || config.url.includes('PEGAR_') || config.publishableKey.includes('PEGAR_')) throw new Error('Falta la URL o la clave publishable en cloud-config.js.');
+    client = window.supabase.createClient(config.url, config.publishableKey);
+    return client;
+  }
+  const localFileHint = location.protocol === 'file:'
+    ? '\n\nLa aplicación está abierta como archivo local (file://). Si el navegador bloquea la conexión por CORS, abrila desde GitHub Pages o desde un servidor local http://localhost.'
+    : '';
   function emptyData() { return { clients: [], jobs: [], equipment: [], quotes: [], expenses: [], stockItems: [], stockMoves: [] }; }
   function normalizeData(data) {
     const normalized = { ...emptyData(), ...(data || {}) };
@@ -103,6 +114,23 @@
     } catch (err) { showError(err); }
     finally { loading = false; }
   }
+  function installAuthListener() {
+    if (!client || authListenerInstalled) return;
+    authListenerInstalled = true;
+    client.auth.onAuthStateChange((event, session) => {
+      user = session?.user || null;
+      if (event === 'SIGNED_OUT' || !user) {
+        loaded = false; loading = false; membership = null; lastUpdatedAt = null;
+        db = emptyData(); localStorage.removeItem(DBKEY);
+        document.querySelector('.app').style.visibility = 'hidden';
+        showGate('Iniciá sesión como administrador. No se permiten altas de usuario desde esta pantalla.');
+        return;
+      }
+      if (event === 'PASSWORD_RECOVERY') {
+        setTimeout(async () => { await loadForUser(); if (loaded) showPasswordModal('recovery'); }, 0);
+      } else if (event === 'SIGNED_IN' || event === 'INITIAL_SESSION') setTimeout(loadForUser, 0);
+    });
+  }
   async function initializeWorkspace(data) {
     errorBox.textContent = '';
     try {
@@ -160,11 +188,21 @@
 
   document.getElementById('signInBtn').onclick = async () => {
     errorBox.textContent = '';
-    const { error } = await client.auth.signInWithPassword({
-      email: document.getElementById('authEmail').value.trim(),
-      password: document.getElementById('authPassword').value
-    });
-    if (error) showError('No se pudo iniciar sesión. Verificá el correo y la contraseña.');
+    const button = document.getElementById('signInBtn');
+    button.disabled = true; button.textContent = 'Conectando…';
+    try {
+      initializeClient(); installAuthListener();
+      const { data, error } = await client.auth.signInWithPassword({
+        email: document.getElementById('authEmail').value.trim(),
+        password: document.getElementById('authPassword').value
+      });
+      if (error) showError(`No se pudo iniciar sesión: ${error.message || 'verificá el correo y la contraseña.'}${localFileHint}`);
+      else if (data?.user) { user = data.user; await loadForUser(); }
+    } catch (error) {
+      showError(`No se pudo conectar con Supabase: ${error?.message || error}${localFileHint}`);
+    } finally {
+      button.disabled = false; button.textContent = 'Iniciar sesión';
+    }
   };
   document.getElementById('forgotPasswordBtn').onclick = async () => {
     errorBox.textContent = '';
@@ -233,30 +271,20 @@
   localStorage.removeItem(DBKEY);
   document.querySelector('.app').style.visibility = 'hidden';
   renderAll();
-  const config = window.NP_CLOUD_CONFIG || {};
-  if (!window.supabase || !config.url || config.url.includes('PEGAR_') || !config.publishableKey || config.publishableKey.includes('PEGAR_')) {
-    showGate('Falta vincular esta aplicación con el proyecto de base de datos.'); return;
+  try {
+    initializeClient();
+  } catch (error) {
+    showGate(`No se pudo inicializar Supabase: ${error?.message || error}${localFileHint}`);
   }
-  client = window.supabase.createClient(config.url, config.publishableKey);
-  client.auth.onAuthStateChange((event, session) => {
-    user = session?.user || null;
-    if (event === 'SIGNED_OUT' || !user) {
-      loaded = false; loading = false; membership = null; lastUpdatedAt = null;
-      db = emptyData(); localStorage.removeItem(DBKEY);
-      document.querySelector('.app').style.visibility = 'hidden';
-      showGate('Iniciá sesión como administrador. No se permiten altas de usuario desde esta pantalla.');
-      return;
-    }
-    if (event === 'PASSWORD_RECOVERY') {
-      setTimeout(async () => { await loadForUser(); if (loaded) showPasswordModal('recovery'); }, 0);
-    } else if (event === 'SIGNED_IN' || event === 'INITIAL_SESSION') setTimeout(loadForUser, 0);
-  });
-  client.auth.getSession().then(({ data, error }) => {
-    if (error) showError(error);
-    user = data.session?.user || null;
-    if (user) loadForUser();
-    else showGate('Iniciá sesión como administrador. El primer acceso se realiza mediante una invitación segura.');
-  });
+  if (client) {
+    installAuthListener();
+    client.auth.getSession().then(({ data, error }) => {
+      if (error) showError(error);
+      user = data.session?.user || null;
+      if (user) loadForUser();
+      else showGate(`Iniciá sesión como administrador. El primer acceso se realiza mediante una invitación segura.${localFileHint}`);
+    }).catch(error => showError(`No se pudo comprobar la sesión: ${error?.message || error}${localFileHint}`));
+  }
 
   async function refreshWorkspaceIfChanged() {
     if (!user || !loaded || saving || saveTimer) return;

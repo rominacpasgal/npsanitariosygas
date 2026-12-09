@@ -2,6 +2,36 @@
 (() => {
   if (!Array.isArray(db.stockItems)) db.stockItems = [];
   if (!Array.isArray(db.stockMoves)) db.stockMoves = [];
+  const stockCodeTaken = code => db.stockItems.some(item => /^\d{1,5}$/.test(String(item.code||''))&&Number(item.code)===Number(code));
+  const suggestedStockCode = () => {
+    const codes=db.stockItems.map(item=>Number(item.code)).filter(code=>Number.isInteger(code)&&code>=1&&code<=99999);
+    for(let code=(codes.length?Math.max(...codes):0)+1;code<=99999;code++)if(!stockCodeTaken(code))return String(code);
+    for(let code=1;code<=99999;code++)if(!stockCodeTaken(code))return String(code);
+    return '';
+  };
+  function normalizeIndividualStock(){
+    if(db._individualStockSchema===1)return false;
+    const used=new Set();let changed=false;const expanded=[];
+    for(const original of db.stockItems){
+      const count=Math.max(0,Math.floor(Number(original.quantity??original.qty??0)));
+      const originalId=original.id||crypto.randomUUID();
+      const units=count>0?count:1;
+      for(let n=0;n<units;n++){
+        const item=n===0?original:{...original,id:crypto.randomUUID(),code:''};
+        item.id=n===0?originalId:item.id;item.quantity=count>0?1:0;delete item.qty;
+        let code=String(item.code||'').trim();
+        if(!/^\d{1,5}$/.test(code)||used.has(String(Number(code)))){code='';}
+        if(!code){for(let candidate=1;candidate<=99999;candidate++){const value=String(candidate);if(!used.has(value)){code=value;break;}}}
+        if(code){item.code=code;used.add(String(Number(code)));}else item.code='';
+        expanded.push(item);
+      }
+      if(count!==Number(original.quantity??original.qty??0)||units!==1)changed=true;
+    }
+    db.stockItems=expanded;db._individualStockSchema=1;return true||changed;
+  }
+  normalizeIndividualStock();
+  window.normalizeIndividualStock=normalizeIndividualStock;
+  window.suggestedStockCode=suggestedStockCode;
   if (Array.isArray(updatedFields.job)) {
     updatedFields.job = updatedFields.job.filter(([name]) => !['materials','repairs','consumables'].includes(name));
     if (!updatedFields.job.some(([name])=>name==='requestDate')) updatedFields.job.splice(1,0,['requestDate','Fecha de solicitud','date']);
@@ -70,17 +100,17 @@
   window.renderJobs = function (query = '') {
     const state = document.getElementById('jobFilter')?.value || '';
     const rows = db.jobs.filter(j => (!state || j.status === state) &&
-      (!query || [clientName(j.client),j.title,j.address,j.description,...(j.materialItems||[]).map(m=>m.description)]
+      (!query || [clientName(j.client),j.title,j.address,j.description,...(j.materialItems||[]).map(m=>m.description),...(j.stockUsedItems||[]).flatMap(m=>[m.code,m.name])]
         .join(' ').toLowerCase().includes(query.toLowerCase())))
       .sort((a,b) => (b.realizedDate || b.date || '').localeCompare(a.realizedDate || a.date || '') || (b.time || '').localeCompare(a.time || ''));
     document.getElementById('jobsTable').innerHTML = rows.length ? rows.map(j => {
       const total = Number(j.amount || 0), paid = Number(j.paidAmount ?? (j.paid ? total : 0));
       const materialItems=Array.isArray(j.materialItems)?j.materialItems:[];
-      const materialsBilled=materialItems.reduce((sum,p)=>sum+Number(p.quantity||0)*Number(p.unitCost||0),0);
+      const stockItems=j.stockUsedItems||[],materialsBilled=materialItems.reduce((sum,p)=>sum+Number(p.quantity||0)*Number(p.unitCost||0),0)+stockItems.reduce((sum,p)=>sum+Number(p.unitPrice||p.unitCost||0),0);
       const labor=Number(j.laborAmount??Math.max(0,total-materialsBilled));
       const equipment = db.equipment.find(e => e.id === j.equipment);
-      const materialsSummary=materialItems.map(p=>`${p.quantity} × ${p.description} · ${money(Number(p.quantity||0)*Number(p.unitCost||0))}`).join(', ');
-      const items = [['Mano de obra',money(labor)],['Materiales',money(materialsBilled)],['Detalle de materiales',materialsSummary],['Realizado',j.description],['Fecha de solicitud',j.requestDate?dateFmt(j.requestDate):'No registrada'],['Fecha de realización',dateFmt(j.realizedDate||(['Completado','Pendiente de cobro','Pagado'].includes(j.status)?j.date:''))],
+      const materialsSummary=materialItems.map(p=>`${p.quantity} × ${p.description} · ${money(Number(p.quantity||0)*Number(p.unitCost||0))}`).join(', '),stockSummary=stockItems.map(p=>`${p.code||'—'} · ${p.name} · ${money(Number(p.unitPrice||p.unitCost||0))}`).join(', ');
+      const items = [['Mano de obra',money(labor)],['Materiales',money(materialsBilled)],['Detalle de materiales',materialsSummary],['Repuestos del stock',stockSummary],['Realizado',j.description],['Fecha de solicitud',j.requestDate?dateFmt(j.requestDate):'No registrada'],['Fecha de realización',dateFmt(j.realizedDate||(['Completado','Pendiente de cobro','Pagado'].includes(j.status)?j.date:''))],
         ['Cobros',paymentsFor(j).map(p=>`${dateFmt(p.date)}: ${money(p.amount)}`).join(' · ')],['Equipo',equipment ? [equipment.name,equipment.brand,equipment.model,equipment.installYear,equipment.type].filter(Boolean).join(' · ') : ''],
         ['Garantía',j.warrantyMonths ? `${j.warrantyMonths} meses` : 'No especificada'],['Observaciones',j.notes]].filter(x => x[1]);
       return `<tr><td><span class="muted">Solicitud:</span> ${j.requestDate?dateFmt(j.requestDate):'—'}<br><span class="muted">Realización:</span> ${dateFmt(j.realizedDate||(['Completado','Pendiente de cobro','Pagado'].includes(j.status)?j.date:''))}<br><span class="muted">Agenda:</span> ${dateFmt(j.date)} ${esc(j.time||'')}</td><td>${esc(clientName(j.client))}</td>
@@ -169,11 +199,13 @@
     form.elements.namedItem('title').value = `Presupuesto aprobado: ${(quote.title||quote.detail||'Trabajo').slice(0,55)}`;
     form.elements.namedItem('description').value = quote.detail||'';
     form.elements.namedItem('notes').value = quote.extra||'';
-    const items=Array.isArray(quote.materialItems)?quote.materialItems:[],materialTotal=items.reduce((sum,item)=>sum+Number(item.quantity||0)*Number(item.unitCost||0),0),labor=Number(quote.laborAmount??Math.max(0,Number(quote.amount||0)-materialTotal));
+    const items=Array.isArray(quote.materialItems)?quote.materialItems:[],materialTotal=items.reduce((sum,item)=>sum+Number(item.quantity||0)*Number(item.unitCost||0),0)+(quote.stockItems||[]).reduce((sum,item)=>sum+Number(item.unitPrice||0),0),labor=Number(quote.laborAmount??Math.max(0,Number(quote.amount||0)-materialTotal));
     form.elements.namedItem('amount').value = labor;
     items.forEach(item=>window.addJobMaterialRow(item));
     window.updateJobMaterialSummary();
-    form.elements.namedItem('status').value = 'Pendiente';
+    for(const item of quote.stockItems||[])window.addJobStockRow({itemId:item.itemId,unitPrice:item.unitPrice});
+    window.updateJobMaterialSummary();
+    form.elements.namedItem('status').value = 'Agendado';
     form.elements.namedItem('quoteId').value = quote.id;
   };
 
@@ -208,7 +240,7 @@
   }
   if (!document.getElementById('page-stock')) {
     const section = document.createElement('section'); section.className = 'section'; section.id = 'page-stock';
-    section.innerHTML = `<div class="heading"><div><div class="eyebrow">Inventario</div><h1>Stock de repuestos</h1><div class="sub">Controlá existencias, costos de compra y precios cobrados al cliente.</div></div><div class="actions"><button class="btn primary" onclick="openStockItem()">＋ Nuevo repuesto</button><button class="btn" onclick="openForm('expense')">＋ Registrar compra</button></div></div><div class="panel table-wrap"><table class="data-table"><thead><tr><th>Repuesto</th><th>Existencia</th><th>Costo unitario</th><th>Precio al cliente</th><th>Mínimo</th><th>Acciones</th></tr></thead><tbody id="stockTable"></tbody></table></div><div class="info">Al registrar una compra, indicá el repuesto y la cantidad para sumar unidades al stock. Al usar repuestos en un trabajo, se guarda el costo y se agregan al total a cobrar.</div>`;
+    section.innerHTML = `<div class="heading"><div><div class="eyebrow">Inventario</div><h1>Stock de repuestos</h1><div class="sub">Cada unidad tiene su propio código numérico, aunque varias sean del mismo tipo.</div></div><div class="actions"><button class="btn primary" onclick="openStockItem()">＋ Nuevo repuesto</button><button class="btn" onclick="openForm('expense')">＋ Registrar compra</button></div></div><div class="panel table-wrap"><table class="data-table"><thead><tr><th>Código / repuesto</th><th>Disponibilidad</th><th>Costo unitario</th><th>Precio al cliente</th><th>Mínimo por tipo</th><th>Acciones / trabajo usado</th></tr></thead><tbody id="stockTable"></tbody></table></div><div class="info">Podés registrar repuestos recuperados sin cargar una compra. En un trabajo, las unidades seleccionadas se descuentan al pasar a “En curso” o a un estado realizado; cada una queda vinculada al trabajo donde se usó.</div>`;
     document.querySelector('main .content').appendChild(section);
   }
   const baseNavigate = window.navigate;
@@ -220,6 +252,15 @@
     document.getElementById('sidebar').classList.remove('open'); renderStock();
   };
   const qty = item => Number(item.quantity ?? item.qty ?? 0);
+  function restoreStockUnits(item,count){
+    if(!item)return;
+    for(let n=0;n<count;n++){
+      const available=db.stockItems.find(candidate=>candidate.id===item.id);
+      if(available&&qty(available)<1){available.quantity=1;continue;}
+      const code=window.suggestedStockCode();if(!code)continue;
+      db.stockItems.push({...item,id:crypto.randomUUID(),code,quantity:1});
+    }
+  }
   function migrateLegacyWorkMaterials(){
     let changed=false;const migratedIds=new Set();
     for(const job of db.jobs){
@@ -235,10 +276,10 @@
           return {description,quantity:Number(p.quantity||0),unitCost:billedUnit,purchaseCost:actualUnit,lineTotal:Number(p.quantity||0)*billedUnit};
         });
         job.materialItems=[...(Array.isArray(job.materialItems)?job.materialItems:[]),...converted];
-        for(const p of legacyParts){const item=db.stockItems.find(i=>i.id===p.itemId);if(item)item.quantity=qty(item)+Number(p.quantity||0);}
+        for(const p of legacyParts){const item=db.stockItems.find(i=>i.id===p.itemId);restoreStockUnits(item,Math.max(0,Math.floor(Number(p.quantity||0))));}
         migratedIds.add(job.id);changed=true;
       } else if(usageMoves.length){
-        for(const movement of usageMoves){const item=db.stockItems.find(i=>i.id===movement.itemId);if(item)item.quantity=qty(item)+Math.abs(Number(movement.quantity||0));}
+        for(const movement of usageMoves){const item=db.stockItems.find(i=>i.id===movement.itemId);restoreStockUnits(item,Math.abs(Math.floor(Number(movement.quantity||0))));}
         migratedIds.add(job.id);changed=true;
       }
       if(legacyParts.length||Object.prototype.hasOwnProperty.call(job,'partsUsed')){delete job.partsUsed;changed=true;}
@@ -253,17 +294,20 @@
   }
   window.renderStock = function() {
     const target = document.getElementById('stockTable'); if (!target) return;
-    target.innerHTML = db.stockItems.length ? [...db.stockItems].sort((a,b)=>a.name.localeCompare(b.name,'es')).map(item => {
-      const low = Number(item.minimum || 0) > 0 && qty(item) <= Number(item.minimum || 0);
-      return `<tr><td><b>${esc(item.name)}</b>${item.code?`<br><span class="muted">${esc(item.code)}</span>`:''}</td><td><b>${qty(item)}</b> ${esc(item.unit||'u.')}${low?' <span class="badge pending">Stock bajo</span>':''}</td><td>${money(item.unitCost)}</td><td>${money(item.unitPrice)}</td><td>${Number(item.minimum||0)}</td><td><button class="btn" style="padding:6px 9px" onclick="openStockItem('${item.id}')">Editar</button> <button class="btn" style="padding:6px 9px" onclick="deleteStockItem('${item.id}')">Eliminar</button></td></tr>`;
+    target.innerHTML = db.stockItems.length ? [...db.stockItems].sort((a,b)=>Number(a.code)-Number(b.code)||a.name.localeCompare(b.name,'es')).map(item => {
+      const availableByName=db.stockItems.filter(candidate=>candidate.name===item.name&&qty(candidate)>0).length;
+      const low = Number(item.minimum || 0) > 0 && availableByName <= Number(item.minimum || 0);
+      const usage=db.stockMoves.find(m=>m.type==='usage'&&m.itemId===item.id),usedJob=usage&&db.jobs.find(j=>j.id===usage.referenceId);
+      return `<tr><td><b>${esc(item.name)}</b><br><span class="muted">Código ${esc(item.code||'—')}</span>${item.observation?`<br><span class="muted">${esc(item.observation)}</span>`:''}</td><td><b>${qty(item)>0?'Disponible':usedJob?'Usado':'No disponible'}</b>${low?' <span class="badge pending">Stock bajo</span>':''}</td><td>${money(item.unitCost)}</td><td>${money(item.unitPrice)}</td><td>${Number(item.minimum||0)}</td><td>${usedJob?`<span class="muted">${esc(usedJob.title||usedJob.description||'Trabajo')} · ${dateFmt(usedJob.realizedDate||usedJob.date)}</span><br>`:''}<button class="btn" style="padding:6px 9px" onclick="openStockItem('${item.id}')">Editar</button> <button class="btn" style="padding:6px 9px" onclick="deleteStockItem('${item.id}')">Eliminar</button></td></tr>`;
     }).join('') : '<tr><td colspan="6" class="empty">Todavía no hay repuestos. Agregá uno o vinculá una compra a un artículo nuevo.</td></tr>';
   };
   window.openStockItem = function(id=null) {
     const old = id ? db.stockItems.find(x=>x.id===id) : null;
     const modal = document.getElementById('modalBack'), fields = document.getElementById('formFields');
     document.getElementById('modalTitle').textContent = old ? 'Editar repuesto' : 'Nuevo repuesto';
-    fields.innerHTML = `<div class="field"><label>Nombre del repuesto</label><input name="stockName" required></div><div class="field"><label>Código (opcional)</label><input name="stockCode"></div><div class="field"><label>Unidad</label><input name="stockUnit" value="u."></div><div class="field"><label>Existencia inicial</label><input name="stockQty" type="number" min="0" step="0.01" value="0"></div><div class="field"><label>Costo por unidad ($)</label><input name="stockCost" type="number" min="0" step="0.01" value="0"></div><div class="field"><label>Precio al cliente ($)</label><input name="stockPrice" type="number" min="0" step="0.01" value="0"></div><div class="field"><label>Alerta de stock mínimo</label><input name="stockMin" type="number" min="0" step="0.01" value="0"></div>`;
-    if(old){const f=document.getElementById('entryForm');f.elements.stockName.value=old.name;f.elements.stockCode.value=old.code||'';f.elements.stockUnit.value=old.unit||'u.';f.elements.stockQty.value=qty(old);f.elements.stockQty.disabled=true;f.elements.stockCost.value=old.unitCost||0;f.elements.stockPrice.value=old.unitPrice||0;f.elements.stockMin.value=old.minimum||0;}
+    fields.innerHTML = `<div class="field"><label>Nombre del repuesto</label><input name="stockName" required></div><div class="field"><label>Código numérico (1 a 5 dígitos)</label><input name="stockCode" type="number" min="1" max="99999" step="1" required></div><div class="field"><label>Unidad</label><input name="stockUnit" value="u."></div><div class="field"><label>Observación</label><textarea name="stockObservation"></textarea></div><div class="field"><label>Unidades individuales a dar de alta</label><input name="stockQty" type="number" min="0" step="1" value="1"></div><div class="field"><label>Costo unitario ($)</label><input name="stockCost" type="number" min="0" step="0.01" value="0"></div><div class="field"><label>Precio al cliente ($)</label><input name="stockPrice" type="number" min="0" step="0.01" value="0"></div><div class="field"><label>Alerta de stock mínimo</label><input name="stockMin" type="number" min="0" step="1" value="0"></div>`;
+    const f=document.getElementById('entryForm');f.elements.stockCode.value=old?.code||window.suggestedStockCode();
+    if(old){f.elements.stockName.value=old.name;f.elements.stockUnit.value=old.unit||'u.';f.elements.stockObservation.value=old.observation||'';f.elements.stockQty.value=qty(old);f.elements.stockQty.disabled=true;f.elements.stockCost.value=old.unitCost||0;f.elements.stockPrice.value=old.unitPrice||0;f.elements.stockMin.value=old.minimum||0;}
     document.getElementById('entryForm').dataset.stockEdit=id||''; modal.classList.add('open');
   };
   const originalOpen = window.openForm;
@@ -315,7 +359,7 @@
   window.updateJobPaymentSummary=function(){
     const form=document.getElementById('entryForm'),container=document.getElementById('jobPaymentRows');if(!form||!container)return;
     const paid=[...container.querySelectorAll('[data-payment-amount]')].reduce((sum,input)=>sum+Number(input.value||0),0);
-    const labor=Number(form.elements.namedItem('amount')?.value||0),materials=[...document.querySelectorAll('#jobMaterialRows .job-material-row')].reduce((sum,row)=>sum+Number(row.querySelector('[data-material-quantity]').value||0)*Number(row.querySelector('[data-material-unit-cost]').value||0),0),total=labor+materials,due=Math.max(0,total-paid),summary=document.getElementById('jobPaymentSummary');
+    const labor=Number(form.elements.namedItem('amount')?.value||0),materials=[...document.querySelectorAll('#jobMaterialRows .job-material-row')].reduce((sum,row)=>sum+Number(row.querySelector('[data-material-quantity]').value||0)*Number(row.querySelector('[data-material-unit-cost]').value||0),0),stock=[...document.querySelectorAll('#jobStockRows [data-stock-price]')].reduce((sum,input)=>sum+Number(input.value||0),0),total=labor+materials+stock,due=Math.max(0,total-paid),summary=document.getElementById('jobPaymentSummary');
     if(summary)summary.innerHTML=`<b>Total del trabajo:</b> ${money(total)} · <b>Total cobrado:</b> ${money(paid)} · <b>Saldo pendiente:</b> <span style="color:${due>0?'var(--red)':'var(--green)'};font-weight:700">${money(due)}</span>`;
   };
   window.updateJobMaterialSummary=function(){
@@ -325,9 +369,33 @@
       const quantity=Number(row.querySelector('[data-material-quantity]').value||0),cost=Number(row.querySelector('[data-material-unit-cost]').value||0),subtotal=quantity*cost;
       row.querySelector('[data-material-subtotal]').textContent=money(subtotal);materialTotal+=subtotal;
     });
-    const labor=Number(form.elements.namedItem('amount')?.value||0),total=labor+materialTotal,summary=document.getElementById('jobPriceBreakdown');
-    if(summary)summary.innerHTML=`<b>Mano de obra:</b> ${money(labor)} · <b>Materiales:</b> ${money(materialTotal)} · <b>Total del trabajo:</b> ${money(total)}`;
+      const stockTotal=[...document.querySelectorAll('#jobStockRows .job-stock-row')].reduce((sum,row)=>sum+Number(row.querySelector('[data-stock-price]').value||0),0);
+    const labor=Number(form.elements.namedItem('amount')?.value||0),total=labor+materialTotal+stockTotal,summary=document.getElementById('jobPriceBreakdown');
+    if(summary)summary.innerHTML=`<b>Mano de obra:</b> ${money(labor)} · <b>Materiales:</b> ${money(materialTotal+stockTotal)} · <b>Total del trabajo:</b> ${money(total)}`;
     window.updateJobPaymentSummary?.();
+  };
+  function stockOptions(selectedId='',allowUnavailable=[]){
+    const allowed=new Set(allowUnavailable);
+    return '<option value="">Seleccionar repuesto del stock</option>'+db.stockItems.filter(item=>qty(item)>0||item.id===selectedId||allowed.has(item.id)).sort((a,b)=>Number(a.code)-Number(b.code)).map(item=>`<option value="${item.id}" ${item.id===selectedId?'selected':''}>${esc(item.code||'—')} · ${esc(item.name)}</option>`).join('');
+  }
+  window.addJobStockRow=function(line={}){
+    const container=document.getElementById('jobStockRows');if(!container)return;
+    const oldJob=db.jobs.find(job=>job.id===currentEditId),allowed=(oldJob?.stockUsedItems||[]).map(item=>item.itemId);
+    const row=document.createElement('div');row.className='job-stock-row';row.style.cssText='display:grid;grid-template-columns:minmax(180px,1.5fr) minmax(110px,1fr) 100px 38px;gap:7px;align-items:end;padding:8px 0;border-bottom:1px solid var(--line)';
+    row.innerHTML=`<div class="field"><label>Repuesto (código · nombre)</label><select data-stock-select>${stockOptions(line.itemId||'',allowed)}</select></div><div class="field"><label>Precio al cliente ($)</label><input data-stock-price type="number" min="0" step="0.01" value="${line.unitPrice??line.unitCost??''}"></div><div class="field"><label>Subtotal</label><strong data-stock-subtotal>${money(line.unitPrice??line.unitCost??0)}</strong></div><button type="button" class="btn" data-remove-stock>×</button>`;
+    const select=row.querySelector('[data-stock-select]'),price=row.querySelector('[data-stock-price]');
+    if(!line.unitPrice&&!line.unitCost)price.value='';
+    select.onchange=()=>{const item=db.stockItems.find(i=>i.id===select.value);if(item)price.value=String(item.unitPrice??item.unitCost??0);else price.value='';window.updateJobMaterialSummary();};
+    price.oninput=window.updateJobMaterialSummary;row.querySelector('[data-remove-stock]').onclick=()=>{row.remove();window.updateJobMaterialSummary();};container.appendChild(row);window.updateJobMaterialSummary();
+  };
+  window.addQuoteStockRow=function(line={}){
+    const container=document.getElementById('quoteStockRows');if(!container)return;
+    const row=document.createElement('div');row.className='quote-stock-row';row.style.cssText='display:grid;grid-template-columns:minmax(180px,1.5fr) minmax(110px,1fr) 100px 38px;gap:7px;align-items:end;padding:8px 0;border-bottom:1px solid var(--line)';
+    row.innerHTML=`<div class="field"><label>Repuesto (código · nombre)</label><select data-quote-stock-select>${stockOptions(line.itemId||'')}</select></div><div class="field"><label>Precio al cliente ($)</label><input data-quote-stock-price type="number" min="0" step="0.01" value="${line.unitPrice??''}"></div><div class="field"><label>Subtotal</label><strong data-quote-stock-subtotal>${money(line.unitPrice||0)}</strong></div><button type="button" class="btn" data-remove-quote-stock>×</button>`;
+    const select=row.querySelector('[data-quote-stock-select]'),price=row.querySelector('[data-quote-stock-price]');
+    if(!line.unitPrice)price.value='';
+    select.onchange=()=>{const item=db.stockItems.find(i=>i.id===select.value);if(item)price.value=String(item.unitPrice??item.unitCost??0);else price.value='';window.updateQuoteMaterialSummary();};
+    price.oninput=window.updateQuoteMaterialSummary;row.querySelector('[data-remove-quote-stock]').onclick=()=>{row.remove();window.updateQuoteMaterialSummary();};container.appendChild(row);window.updateQuoteMaterialSummary();
   };
   window.addQuoteMaterialRow=function(item={}){
     const container=document.getElementById('quoteMaterialRows');if(!container)return;
@@ -340,7 +408,8 @@
     const form=document.getElementById('entryForm'),container=document.getElementById('quoteMaterialRows');if(!form||!container)return;
     let materialTotal=0;
     container.querySelectorAll('.quote-material-row').forEach(row=>{const quantity=Number(row.querySelector('[data-quote-material-quantity]').value||0),cost=Number(row.querySelector('[data-quote-material-cost]').value||0),subtotal=quantity*cost;row.querySelector('[data-quote-material-subtotal]').textContent=money(subtotal);materialTotal+=subtotal;});
-    const labor=Number(form.elements.namedItem('amount')?.value||0),total=labor+materialTotal,summary=document.getElementById('quotePriceBreakdown');
+    const stockTotal=[...document.querySelectorAll('#quoteStockRows .quote-stock-row')].reduce((sum,row)=>{const price=Number(row.querySelector('[data-quote-stock-price]').value||0);row.querySelector('[data-quote-stock-subtotal]').textContent=money(price);return sum+price;},0);
+    const labor=Number(form.elements.namedItem('amount')?.value||0),total=labor+materialTotal+stockTotal,summary=document.getElementById('quotePriceBreakdown');
     if(summary)summary.innerHTML=`<b>Mano de obra:</b> ${money(labor)} · <b>Materiales:</b> ${money(materialTotal)} · <b>Total del presupuesto:</b> ${money(total)}`;
   };
   window.openForm = function(type,id=null) {
@@ -354,8 +423,9 @@
       if(amount)amount.value=String(quote?Number(quote.laborAmount??Math.max(0,Number(quote.amount||0)-itemsTotal)):Number(amount.value||0));
       const extra=form.elements.namedItem('extra');if(extra&&quote&&!items.length){const preserved=[quote.detail,quote.extra].map(value=>String(value||'').trim()).filter((value,index,array)=>value&&array.indexOf(value)===index);if(preserved.length)extra.value=preserved.join('\n\n');}
       const amountField=amount?.closest('.field');
-      amountField?.insertAdjacentHTML('afterend',`<div class="field full"><label>Repuestos o materiales del presupuesto</label><div id="quoteMaterialRows" style="border:1px solid var(--line);border-radius:8px;padding:8px"></div><button type="button" class="btn" style="justify-self:start" onclick="addQuoteMaterialRow()">＋ Agregar renglón</button><small class="muted">Ingresá cada material con cantidad y costo unitario. El total suma mano de obra y materiales.</small></div><div class="field full"><div id="quotePriceBreakdown" class="info" style="margin:0"></div></div>`);
+      amountField?.insertAdjacentHTML('afterend',`<div class="field full"><label>Repuestos o materiales del presupuesto</label><div id="quoteMaterialRows" style="border:1px solid var(--line);border-radius:8px;padding:8px"></div><button type="button" class="btn" style="justify-self:start" onclick="addQuoteMaterialRow()">＋ Agregar renglón</button><small class="muted">Ingresá cada material con cantidad y costo unitario.</small></div><div class="field full"><label>Repuestos del stock</label><div id="quoteStockRows" style="border:1px solid var(--line);border-radius:8px;padding:8px"></div><button type="button" class="btn" style="justify-self:start" onclick="addQuoteStockRow()">＋ Agregar repuesto del stock</button><small class="muted">Seleccioná por código y nombre y ajustá el precio cotizado. El resumen para el cliente agrupa todos los materiales.</small></div><div class="field full"><div id="quotePriceBreakdown" class="info" style="margin:0"></div></div>`);
       items.forEach(item=>window.addQuoteMaterialRow(item));
+      (quote?.stockItems||[]).forEach(item=>window.addQuoteStockRow(item));
       const extraField=extra?.closest('.field');if(extraField)extraField.insertAdjacentHTML('beforebegin','<div class="field full"><small class="muted">Este comentario se agrega al mensaje de WhatsApp como información adicional.</small></div>');
       if(amount)amount.oninput=window.updateQuoteMaterialSummary;
       window.updateQuoteMaterialSummary();
@@ -363,7 +433,7 @@
     if(type==='expense') {
       const clientField=form.elements.namedItem('client');
       const jobOptions=db.jobs.map(j=>`<option value="${j.id}">${dateFmt(j.date)} · ${esc(clientName(j.client))} · ${esc(j.title||'Trabajo')}</option>`).join('');
-      const itemOptions=db.stockItems.map(i=>`<option value="${i.id}">${esc(i.name)} (stock: ${qty(i)})</option>`).join('');
+      const itemOptions=db.stockItems.map(i=>`<option value="${i.id}">${esc(i.code||'—')} · ${esc(i.name)} (stock: ${qty(i)})</option>`).join('');
       const fields=document.getElementById('formFields');
       fields.insertAdjacentHTML('beforeend',`<div class="field"><label>Asociar a un trabajo (opcional)</label><select name="jobRef"><option value="">Sin asociar</option>${jobOptions}</select></div><div class="field"><label>Sumar esta compra al stock (opcional)</label><select name="stockItemId"><option value="">No es un repuesto de stock</option>${itemOptions}</select></div><div class="field"><label>Cantidad comprada (unidades enteras)</label><input name="stockQty" type="number" min="0" step="1" value="0" inputmode="numeric"></div>`);
       const expense=id?db.expenses.find(e=>e.id===id):null;
@@ -405,8 +475,9 @@
       const labor=job?Number(job.laborAmount??Math.max(0,Number(job.amount||0)-existingMaterialsTotal)):Number(amount?.value||0);
       if(amount)amount.value=String(labor);
       const amountField=amount?.closest('.field');
-      amountField?.insertAdjacentHTML('afterend',`<div class="field full"><label>Repuestos o materiales del trabajo</label><div id="jobMaterialRows" style="border:1px solid var(--line);border-radius:8px;padding:8px"></div><button type="button" class="btn" style="justify-self:start" onclick="addJobMaterialRow()">＋ Agregar renglón</button><small class="muted">Ingresá descripción, cantidad y costo unitario de cada material. El total suma mano de obra y materiales.</small></div><div class="field full"><div id="jobPriceBreakdown" class="info" style="margin:0"></div></div>`);
-      materialItems.forEach(item=>window.addJobMaterialRow(item));
+      amountField?.insertAdjacentHTML('afterend',`<div class="field full"><label>Repuestos o materiales del trabajo</label><div id="jobMaterialRows" style="border:1px solid var(--line);border-radius:8px;padding:8px"></div><button type="button" class="btn" style="justify-self:start" onclick="addJobMaterialRow()">＋ Agregar renglón</button><small class="muted">Ingresá descripción, cantidad y costo unitario de cada material.</small></div><div class="field full"><label>Repuestos del stock</label><div id="jobStockRows" style="border:1px solid var(--line);border-radius:8px;padding:8px"></div><button type="button" class="btn" style="justify-self:start" onclick="addJobStockRow()">＋ Agregar repuesto del stock</button><small class="muted">Solo aparecen unidades disponibles. El precio al cliente puede modificarse; al pasar el trabajo a En curso o a un estado realizado, la unidad se descuenta.</small></div><div class="field full"><div id="jobPriceBreakdown" class="info" style="margin:0"></div></div>`);
+      materialItems.filter(item=>!item.stockItemId).forEach(item=>window.addJobMaterialRow(item));
+      (job?.stockUsedItems||[]).forEach(item=>window.addJobStockRow(item));
       if(amount)amount.oninput=window.updateJobMaterialSummary;
       const paymentFields=document.createElement('div');paymentFields.className='field full';paymentFields.innerHTML='<label>Cobros / pagos parciales</label><div id="jobPaymentRows" style="border:1px solid var(--line);border-radius:8px;padding:8px"></div><button type="button" class="btn" style="justify-self:start" onclick="addJobPaymentRow()">＋ Agregar cobro</button><div id="jobPaymentSummary" class="info" style="margin:0"></div><small class="muted">Podés anotar cada pago con su fecha y monto. El saldo se actualiza automáticamente.</small>';
       document.getElementById('formFields').appendChild(paymentFields);
@@ -422,14 +493,23 @@
     if(document.getElementById('modalTitle').textContent.includes('repuesto')) {
       event.preventDefault(); const id=form.dataset.stockEdit, old=id?db.stockItems.find(x=>x.id===id):null;
       const name=form.elements.stockName.value.trim();if(!name){toast('Ingresá el nombre del repuesto');return false;}
-      const item=old||{id:crypto.randomUUID(),quantity:0};item.name=name;item.code=form.elements.stockCode.value.trim();item.unit=form.elements.stockUnit.value.trim()||'u.';item.unitCost=Number(form.elements.stockCost.value||0);item.unitPrice=Number(form.elements.stockPrice.value||0);item.minimum=Number(form.elements.stockMin.value||0);
-      if(!old){item.quantity=Number(form.elements.stockQty.value||0);db.stockItems.push(item);}save();closeModal();form.reset();delete form.dataset.stockEdit;toast(old?'Repuesto actualizado':'Repuesto agregado');return false;
+      const code=form.elements.stockCode.value.trim(),quantity=Number(form.elements.stockQty.value||0);
+      if(!/^\d{1,5}$/.test(code)||Number(code)<1||Number(code)>99999){toast('El código debe tener entre 1 y 5 dígitos numéricos.');return false;}
+      if(db.stockItems.some(item=>/^\d{1,5}$/.test(String(item.code||''))&&Number(item.code)===Number(code)&&item.id!==old?.id)){toast('Ese código ya está asignado a otro repuesto.');return false;}
+      if(!old&&(!Number.isInteger(quantity)||quantity<0)){toast('La cantidad inicial debe ser un número entero.');return false;}
+      const base={name,unit:form.elements.stockUnit.value.trim()||'u.',observation:form.elements.stockObservation.value.trim(),unitCost:Number(form.elements.stockCost.value||0),unitPrice:Number(form.elements.stockPrice.value||0),minimum:Number(form.elements.stockMin.value||0)};
+      if(old){Object.assign(old,base,{code});}
+      else{
+        const first={id:crypto.randomUUID(),...base,code,quantity:quantity>0?1:0};db.stockItems.push(first);
+        for(let n=1;n<quantity;n++){const nextCode=window.suggestedStockCode();if(!nextCode){toast('No quedan códigos numéricos disponibles (máximo 99999).');return false;}db.stockItems.push({...base,id:crypto.randomUUID(),code:nextCode,quantity:1});}
+      }
+      save();closeModal();form.reset();delete form.dataset.stockEdit;toast(old?'Repuesto actualizado':'Repuesto agregado');return false;
     }
     const type=formType, beforeExpenseIds=new Set(db.expenses.map(x=>x.id)), editingId=typeof currentEditId==='undefined'?null:currentEditId;
     if(type==='expense'&&field('stockItemId')?.value&&(!Number.isInteger(Number(field('stockQty')?.value))||Number(field('stockQty')?.value)<1)){
       event.preventDefault();toast('Ingresá una cantidad entera mayor a cero para sumar al stock.');return false;
     }
-    let expenseSnapshot=null;
+    let expenseSnapshot=null,expenseOldStockItems=[];
     if(type==='quote'){
       event.preventDefault();
       if(!field('client')?.value){toast('Seleccioná un cliente para el presupuesto.');return false;}
@@ -442,15 +522,23 @@
         if(!description||!Number.isInteger(quantity)||quantity<1||costText===''||!Number.isFinite(unitCost)||unitCost<0){toast('Completá descripción, cantidad entera y costo de cada material.');return false;}
         materialItems.push({description,quantity,unitCost,lineTotal:quantity*unitCost});
       }
+      const stockItems=[];
+      for(const row of form.querySelectorAll('#quoteStockRows .quote-stock-row')){
+        const itemId=row.querySelector('[data-quote-stock-select]').value,rawPrice=row.querySelector('[data-quote-stock-price]').value;
+        if(!itemId&&!rawPrice)continue;
+        const item=db.stockItems.find(candidate=>candidate.id===itemId),unitPrice=Number(rawPrice);
+        if(!item||rawPrice===''||!Number.isFinite(unitPrice)||unitPrice<0||stockItems.some(selected=>selected.itemId===itemId)){toast('Seleccioná un repuesto del stock y verificá su precio. No se puede repetir la misma unidad.');return false;}
+        stockItems.push({itemId:item.id,code:item.code,name:item.name,observation:item.observation||'',quantity:1,unitCost:unitPrice,unitPrice,purchaseCost:Number(item.unitCost||0),lineTotal:unitPrice});
+      }
       const quoteDate=dateToISO(field('date')?.value||'');if(!quoteDate){toast('Ingresá la fecha del presupuesto en formato dd/mm/yyyy.');return false;}
       const rawValid=field('valid')?.value||'',valid=rawValid?dateToISO(rawValid):'';if(rawValid&&!valid){toast('La fecha de validez debe tener formato dd/mm/yyyy.');return false;}
       const incoming=Object.fromEntries(new FormData(form)),laborAmount=Number(incoming.amount||0);
       if(!Number.isFinite(laborAmount)||laborAmount<0){toast('Ingresá un costo válido de mano de obra.');return false;}
-      const materialAmount=materialItems.reduce((sum,item)=>sum+item.lineTotal,0),total=laborAmount+materialAmount;
-      const materialDetails=materialItems.map(item=>`${item.quantity} × ${item.description}: ${money(item.lineTotal)}`);
+      const materialAmount=materialItems.reduce((sum,item)=>sum+item.lineTotal,0)+stockItems.reduce((sum,item)=>sum+item.lineTotal,0),total=laborAmount+materialAmount;
+      const materialDetails=[...materialItems.map(item=>`${item.quantity} × ${item.description}: ${money(item.lineTotal)}`),...stockItems.map(item=>`1 × ${item.name}: ${money(item.lineTotal)}`)];
       const detail=[`Mano de obra: ${money(laborAmount)}`,...(materialDetails.length?['Materiales:',...materialDetails]:[])].join('\n');
       const quote=editingId?db.quotes.find(item=>item.id===editingId):null;
-      const saved={...(quote||{}),...incoming,title,date:quoteDate,valid,laborAmount,materialItems,materialAmount,amount:total,detail,extra:String(incoming.extra||'').trim()};
+      const saved={...(quote||{}),...incoming,title,date:quoteDate,valid,laborAmount,materialItems,stockItems,materialAmount,amount:total,detail,extra:String(incoming.extra||'').trim()};
       if(quote)Object.assign(quote,saved);else{saved.id=crypto.randomUUID();db.quotes.push(saved);}
       form.dataset.stockSubmitBusy='1';save();closeModal();form.reset();currentEditId=null;toast(quote?'Presupuesto actualizado':'Presupuesto guardado');setTimeout(()=>{delete form.dataset.stockSubmitBusy;},0);return false;
     }
@@ -469,6 +557,15 @@
         if(!description||!Number.isInteger(quantity)||quantity<1||costText===''||!Number.isFinite(unitCost)||unitCost<0){toast('Completá descripción, cantidad entera y costo de cada renglón de material.');return false;}
         materialItems.push({description,quantity,unitCost,purchaseCost:unitCost,lineTotal:quantity*unitCost});
       }
+      const stockUsedItems=[];
+      for(const row of form.querySelectorAll('#jobStockRows .job-stock-row')){
+        const itemId=row.querySelector('[data-stock-select]').value,rawPrice=row.querySelector('[data-stock-price]').value;
+        if(!itemId&&!rawPrice)continue;
+        const item=db.stockItems.find(candidate=>candidate.id===itemId),unitPrice=Number(rawPrice),alreadyUsed=(job?.stockUsedItems||[]).some(line=>line.itemId===itemId);
+        if(!item||rawPrice===''||!Number.isFinite(unitPrice)||unitPrice<0||stockUsedItems.some(line=>line.itemId===itemId)){toast('Seleccioná un repuesto disponible y verificá el precio. No se puede repetir la misma unidad.');return false;}
+        if(qty(item)<1&&!alreadyUsed){toast(`El repuesto ${item.code} · ${item.name} ya no está disponible en stock.`);return false;}
+        stockUsedItems.push({itemId:item.id,code:item.code,name:item.name,observation:item.observation||'',quantity:1,unitPrice,unitCost:unitPrice,purchaseCost:Number(item.unitCost||0),lineTotal:unitPrice});
+      }
       const rawDate=field('date')?.value||'',workDate=dateToISO(rawDate);
       if(!workDate){toast('Ingresá la fecha del trabajo en formato dd/mm/yyyy.');return false;}
       const rawRequestDate=field('requestDate')?.value||'',requestDate=rawRequestDate?dateToISO(rawRequestDate):null;
@@ -476,7 +573,7 @@
       const rawRealizedDate=field('realizedDate')?.value||'',enteredRealizedDate=rawRealizedDate?dateToISO(rawRealizedDate):null;
       if(rawRealizedDate&&!enteredRealizedDate){toast('La fecha de realización debe tener formato dd/mm/yyyy.');return false;}
       const incoming=Object.fromEntries(new FormData(form));
-      const laborAmount=Number(incoming.amount||0),materialsAmount=materialItems.reduce((sum,item)=>sum+item.lineTotal,0),total=laborAmount+materialsAmount;
+      const laborAmount=Number(incoming.amount||0),materialsAmount=materialItems.reduce((sum,item)=>sum+item.lineTotal,0)+stockUsedItems.reduce((sum,item)=>sum+item.lineTotal,0),total=laborAmount+materialsAmount;
       const status=incoming.status||'Agendado';
       const payments=[];
       for(const row of form.querySelectorAll('#jobPaymentRows .job-payment-row')){
@@ -490,13 +587,17 @@
       if(status==='Pagado'&&paidAmount<total){const remainder=total-paidAmount;if(total<=0){toast('Ingresá un importe antes de marcar el trabajo como pagado.');return false;}payments.push({date:iso(),amount:remainder});paidAmount=total;}
       if(paidAmount>total){toast('El importe cobrado no puede superar el total del trabajo.');return false;}
       const realizedDate=enteredRealizedDate||(['Completado','Pendiente de cobro','Pagado'].includes(status)?workDate:null);
-      const f={...(job||{}),...incoming,requestDate,realizedDate,date:workDate,laborAmount,materialItems,materialAmount:materialsAmount,amount:total,paidAmount,warrantyMonths:Number(incoming.warrantyMonths||0)};
+      const f={...(job||{}),...incoming,requestDate,realizedDate,date:workDate,laborAmount,materialItems,stockUsedItems,materialAmount:materialsAmount,amount:total,paidAmount,warrantyMonths:Number(incoming.warrantyMonths||0)};
       if(!f.title)f.title=f.description?.slice(0,60)||'Trabajo realizado';
       f.paid=total>0&&paidAmount>=total;
       if(f.paid)f.status='Pagado';
       f.payments=payments;
       delete f.paymentDate;delete f.partsUsed;
       if(job)Object.assign(job,f);else{f.id=crypto.randomUUID();db.jobs.push(f);}
+      const consumesStock=['En curso','Completado','Pendiente de cobro','Pagado'].includes(f.status);
+      for(const prior of job?.stockUsedItems||[]){const stock=db.stockItems.find(item=>item.id===prior.itemId);if(stock)stock.quantity=qty(stock)+1;}
+      db.stockMoves=db.stockMoves.filter(move=>!(move.type==='usage'&&move.referenceId===f.id));
+      if(consumesStock)for(const used of stockUsedItems){const stock=db.stockItems.find(item=>item.id===used.itemId);if(!stock||qty(stock)<1){toast('Un repuesto dejó de estar disponible; no se pudo guardar el trabajo.');return false;}stock.quantity=qty(stock)-1;db.stockMoves.push({id:crypto.randomUUID(),type:'usage',referenceId:f.id,itemId:stock.id,quantity:-1,unitCost:Number(stock.unitCost||0),date:f.realizedDate||f.date});}
       const equipment=db.equipment.find(x=>x.id===f.equipment);if(equipment&&f.realizedDate)equipment.last=f.realizedDate;
       const quoteId=field('quoteId')?.value;if(quoteId){const quote=db.quotes.find(q=>q.id===quoteId);if(quote)quote.jobId=f.id;}
       form.dataset.stockSubmitBusy='1';save();closeModal();form.reset();currentEditId=null;toast(job?'Cambios guardados':'Trabajo guardado');
@@ -511,23 +612,27 @@
       const oldId=editingId, old=oldId?db.expenses.find(x=>x.id===oldId):null;
       expenseSnapshot={oldId,jobRef:field('jobRef')?.value||'',stockItemId:field('stockItemId')?.value||'',stockQty:Number(field('stockQty')?.value||0)};
       if(expenseSnapshot.stockItemId&&!db.stockItems.some(x=>x.id===expenseSnapshot.stockItemId)){event.preventDefault();toast('El repuesto seleccionado ya no está disponible. Actualizá la pantalla y volvé a elegirlo.');return false;}
-      if(old?.stockItemId){const item=db.stockItems.find(x=>x.id===old.stockItemId);if(item)item.quantity=qty(item)-Number(old.stockQty||0);}
+      if(old?.stockItemsCreated?.length){if(old.stockItemsCreated.some(stockId=>db.stockMoves.some(move=>move.type==='usage'&&move.itemId===stockId))){event.preventDefault();toast('No se puede modificar esta compra porque uno de sus repuestos ya fue usado en un trabajo.');return false;}expenseOldStockItems=old.stockItemsCreated.slice();}
     }
     form.dataset.stockSubmitBusy='1';
     const result=originalSubmit.call(this,event);
     if(type==='expense') {
       const created=db.expenses.find(x=>!beforeExpenseIds.has(x.id));const expense=expenseSnapshot.oldId?db.expenses.find(x=>x.id===expenseSnapshot.oldId):created;
-      if(expense){if(expenseSnapshot.stockItemId){const item=db.stockItems.find(x=>x.id===expenseSnapshot.stockItemId),quantity=expenseSnapshot.stockQty;if(!item){toast('No se encontró el repuesto seleccionado; revisá el stock y volvé a guardar.');return false;}if(quantity>0){const oldQuantity=qty(item),oldCost=Number(item.unitCost||0),cost=Number(expense.amount||0)/quantity;item.quantity=oldQuantity+quantity;item.unitCost=item.quantity>0?((oldQuantity*oldCost)+(cost*quantity))/item.quantity:cost;expense.stockItemId=item.id;expense.stockQty=quantity;expense.stockUnitCost=cost;}}
-        expense.jobRef=expenseSnapshot.jobRef;db.stockMoves=db.stockMoves.filter(m=>!(m.type==='purchase'&&m.referenceId===expense.id));if(expense.stockItemId)db.stockMoves.push({id:crypto.randomUUID(),type:'purchase',referenceId:expense.id,itemId:expense.stockItemId,quantity:Number(expense.stockQty||0),unitCost:Number(expense.stockUnitCost||0),date:expense.date});save();}
+      if(expense){if(expenseSnapshot.stockItemId){const template=db.stockItems.find(x=>x.id===expenseSnapshot.stockItemId),quantity=expenseSnapshot.stockQty;if(!template){toast('No se encontró el repuesto seleccionado; revisá el stock y volvé a guardar.');return false;}if(quantity>0){if(!Number.isInteger(quantity)||quantity<1){toast('La compra debe tener una cantidad entera mayor que cero.');return false;}const cost=Number(expense.amount||0)/quantity,created=[];for(let n=0;n<quantity;n++){const code=window.suggestedStockCode();if(!code){toast('No quedan códigos numéricos disponibles (máximo 99999).');return false;}const newItem={...template,id:crypto.randomUUID(),code,quantity:1,unitCost:cost};db.stockItems.push(newItem);created.push(newItem.id);db.stockMoves.push({id:crypto.randomUUID(),type:'purchase',referenceId:expense.id,itemId:newItem.id,quantity:1,unitCost:cost,date:expense.date});}expense.stockItemId=template.id;expense.stockQty=quantity;expense.stockUnitCost=cost;expense.stockItemsCreated=created;}}
+        else{expense.stockItemsCreated=[];delete expense.stockItemId;expense.stockQty=0;}
+        if(expenseOldStockItems.length){db.stockItems=db.stockItems.filter(item=>!expenseOldStockItems.includes(item.id));db.stockMoves=db.stockMoves.filter(move=>!expenseOldStockItems.includes(move.itemId));}
+        expense.jobRef=expenseSnapshot.jobRef;db.stockMoves=db.stockMoves.filter(move=>move.type!=='purchase'||move.referenceId!==expense.id||expense.stockItemsCreated?.includes(move.itemId));save();}
     }
     setTimeout(()=>{delete form.dataset.stockSubmitBusy;},0);
     return result;
   };
   window.deleteStockItem=function(id){const item=db.stockItems.find(x=>x.id===id);if(!item)return;if(db.stockMoves.some(m=>m.itemId===id)||db.expenses.some(e=>e.stockItemId===id)){toast('No se puede eliminar: este repuesto tiene compras o movimientos asociados.');return;}if(confirm('¿Eliminar este repuesto?')){db.stockItems=db.stockItems.filter(x=>x.id!==id);save();}};
   const oldDelete=window.deleteItem;
-  window.deleteItem=function(type,id){if(type==='expenses'){const e=db.expenses.find(x=>x.id===id);if(e?.stockItemId){const item=db.stockItems.find(x=>x.id===e.stockItemId);if(item)item.quantity=Math.max(0,qty(item)-Number(e.stockQty||0));}db.stockMoves=db.stockMoves.filter(m=>!(m.type==='purchase'&&m.referenceId===id));}oldDelete(type,id);};
+  window.deleteItem=function(type,id){if(type==='expenses'){const e=db.expenses.find(x=>x.id===id);if(e?.stockItemsCreated?.length){if(e.stockItemsCreated.some(stockId=>db.stockMoves.some(move=>move.type==='usage'&&move.itemId===stockId))){toast('No se puede eliminar esta compra porque uno de sus repuestos ya fue usado.');return;}db.stockItems=db.stockItems.filter(item=>!e.stockItemsCreated.includes(item.id));}db.stockMoves=db.stockMoves.filter(m=>!(m.type==='purchase'&&m.referenceId===id));}if(type==='jobs'){for(const move of db.stockMoves.filter(entry=>entry.type==='usage'&&entry.referenceId===id)){const item=db.stockItems.find(stock=>stock.id===move.itemId);if(item)item.quantity=qty(item)+1;}db.stockMoves=db.stockMoves.filter(move=>!(move.type==='usage'&&move.referenceId===id));}oldDelete(type,id);save();renderStock();};
+  const baseSetStatus=window.setStatus;
+  window.setStatus=function(id,status){const job=db.jobs.find(item=>item.id===id);if(!job)return;const hasUsage=db.stockMoves.some(move=>move.type==='usage'&&move.referenceId===id),willUse=['En curso','Completado','Pendiente de cobro','Pagado'].includes(status);if(willUse&&!hasUsage&&(job.stockUsedItems||[]).some(line=>{const item=db.stockItems.find(stock=>stock.id===line.itemId);return !item||qty(item)<1;})){toast('Uno de los repuestos del trabajo ya no está disponible. Editá el registro y elegí otra unidad.');renderJobs();return;}baseSetStatus(id,status);if(willUse&&!hasUsage){for(const line of job.stockUsedItems||[]){const item=db.stockItems.find(stock=>stock.id===line.itemId);if(item){item.quantity=qty(item)-1;db.stockMoves.push({id:crypto.randomUUID(),type:'usage',referenceId:id,itemId:item.id,quantity:-1,unitCost:Number(item.unitCost||0),date:job.realizedDate||job.date});}}}else if(!willUse&&hasUsage){for(const move of db.stockMoves.filter(entry=>entry.type==='usage'&&entry.referenceId===id)){const item=db.stockItems.find(stock=>stock.id===move.itemId);if(item)item.quantity=qty(item)+1;}db.stockMoves=db.stockMoves.filter(move=>!(move.type==='usage'&&move.referenceId===id));}save();renderStock();};
   const priorRenderAll=window.renderAll;
-  window.renderAll=function(){const migrated=migrateLegacyWorkMaterials();priorRenderAll();renderStock();if(migrated)window.queueCloudSave?.();};
+  window.renderAll=function(){const migrated=window.normalizeIndividualStock()||migrateLegacyWorkMaterials();priorRenderAll();renderStock();if(migrated)window.queueCloudSave?.();};
   const completedStatuses=new Set(['Completado','Pendiente de cobro','Pagado']);
   const laborAmountForJob=j=>Number(j.laborAmount??Math.max(0,Number(j.amount||0)-(Array.isArray(j.materialItems)?j.materialItems.reduce((sum,item)=>sum+Number(item.quantity||0)*Number(item.unitCost||0),0):0)));
   const laborShareForPayment=(job,payment)=>{const total=Number(job.amount||0),labor=laborAmountForJob(job);return completedStatuses.has(job.status)&&total>0?Math.min(labor,Number(payment.amount||0)*labor/total):0;};
@@ -551,7 +656,7 @@
     const cashReceived=cashPayments.reduce((sum,x)=>sum+Number(x.p.amount||0),0);
     const profit=cashPayments.reduce((sum,{job,p})=>sum+laborShareForPayment(job,p),0);
     const isMaterialExpense=e=>['Materiales','Repuestos'].includes(e.category);
-    const materials=performedJobs.flatMap(j=>Array.isArray(j.materialItems)?j.materialItems:[]).reduce((sum,item)=>sum+Number(item.quantity||0)*Number(item.purchaseCost??item.unitCost??0),0);
+    const materials=performedJobs.reduce((sum,j)=>sum+(Array.isArray(j.materialItems)?j.materialItems:[]).reduce((subtotal,item)=>subtotal+Number(item.quantity||0)*Number(item.purchaseCost??item.unitCost??0),0)+(j.stockUsedItems||[]).reduce((subtotal,item)=>subtotal+Number(item.purchaseCost||0),0),0);
     const generalExpenses=db.expenses.filter(e=>e.date?.startsWith(month)&&!e.stockItemId&&!isMaterialExpense(e));
     const general=generalExpenses.reduce((sum,e)=>sum+Number(e.amount||0),0);
     const materialPurchases=db.expenses.filter(e=>e.date?.startsWith(month)&&(e.stockItemId||isMaterialExpense(e)));
@@ -559,7 +664,7 @@
     const setText=(id,value)=>{const el=document.getElementById(id);if(el)el.textContent=value;};
     setText('finNet',money(profit));
     setText('finIncome',money(cashReceived));setText('finIncomeCount',`${cashPayments.length} cobros recibidos`);
-    setText('finMaterials',money(materials));setText('finMaterialsCount',`${performedJobs.reduce((sum,j)=>sum+(Array.isArray(j.materialItems)?j.materialItems.length:0),0)} renglones en trabajos realizados`);
+    setText('finMaterials',money(materials));setText('finMaterialsCount',`${performedJobs.reduce((sum,j)=>sum+(Array.isArray(j.materialItems)?j.materialItems.length:0)+(j.stockUsedItems||[]).length,0)} renglones en trabajos realizados`);
     setText('finExpense',money(general));setText('finExpenseCount',`${generalExpenses.length} gastos generales`);
     setText('finStockPurchases',money(purchaseTotal));setText('finStockPurchasesCount',`${materialPurchases.length} compras; desembolso separado del consumo`);
     const movements=[
@@ -584,7 +689,7 @@
     const csv=rows.map(r=>r.map(x=>'"'+String(x??'').replaceAll('"','""')+'"').join(',')).join('\n');
     const a=document.createElement('a');a.href=URL.createObjectURL(new Blob(['\ufeff'+csv],{type:'text/csv;charset=utf-8'}));a.download=`NP-resultado-${month}.csv`;a.click();URL.revokeObjectURL(a.href);
   };
-  if(migrateLegacyWorkMaterials())save();
+  if(window.normalizeIndividualStock()||migrateLegacyWorkMaterials()){save();window.queueCloudSave?.();}
   renderStock();
   window.renderHome();window.renderFinance();
 })();
